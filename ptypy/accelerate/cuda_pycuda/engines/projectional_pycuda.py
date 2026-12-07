@@ -116,6 +116,8 @@ class _ProjectionEngine_pycuda(projectional_serial._ProjectionEngine_serial):
                          scan.p.coherence.num_object_modes
             except:
                 nmodes = 1
+            # fly-scan models have several PODs (nodes) per probe mode
+            nmodes = getattr(scan, 'pods_per_view', nmodes)
 
             # create buffer arrays
             ash = (fpc * nmodes,) + tuple(geo.shape)

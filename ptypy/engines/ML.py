@@ -20,7 +20,7 @@ from ..utils import parallel
 from .utils import Cnorm2, Cdot
 from . import register
 from .base import BaseEngine, PositionCorrectionEngine
-from ..core.manager import Full, Vanilla, Bragg3dModel, BlockVanilla, BlockFull, GradFull, BlockGradFull
+from ..core.manager import Full, Vanilla, Bragg3dModel, BlockVanilla, BlockFull, GradFull, BlockGradFull, FlyScanFull, BlockFlyScanFull, FlyScanGradFull, BlockFlyScanGradFull
 
 
 __all__ = ['ML']
@@ -124,7 +124,8 @@ class ML(PositionCorrectionEngine):
 
     """
 
-    SUPPORTED_MODELS = [Full, Vanilla, Bragg3dModel, BlockVanilla, BlockFull, GradFull, BlockGradFull]
+    SUPPORTED_MODELS = [Full, Vanilla, Bragg3dModel, BlockVanilla, BlockFull, GradFull, BlockGradFull, FlyScanFull, BlockFlyScanFull,
+                        FlyScanGradFull, BlockFlyScanGradFull]
 
     def __init__(self, ptycho_parent, pars=None):
         """
@@ -212,6 +213,10 @@ class ML(PositionCorrectionEngine):
         elif self.p.ML_type.lower() == "poisson":
             self.ML_model = PoissonModel(self)
         elif self.p.ML_type.lower() == "euclid":
+            if any(getattr(s, 'fly', None) is not None for s in self.ptycho.model.scans.values()):
+                logger.warning('ML_type euclid sums amplitudes over the PODs of a frame, which does '
+                               'not describe the incoherent node sum of a fly-scan model. '
+                               'Use gaussian or poisson.')
             self.ML_model = EuclidModel(self)
         else:
             raise RuntimeError("Unsupported ML_type: '%s'" % self.p.ML_type)

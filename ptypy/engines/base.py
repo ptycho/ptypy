@@ -460,6 +460,9 @@ class PositionCorrectionEngine(BaseEngine):
             self.do_position_refinement = False
         else:
             for label, scan in self.ptycho.model.scans.items():
+                if getattr(scan, 'fly', None) is not None:
+                    raise RuntimeError('Scan %s is a fly-scan model. position_refinement would move the '
+                                       'nodes of a frame independently.' % label)
                 if self.p.position_refinement.amplitude < scan.geometries[0].resolution[0]:
                     self.do_position_refinement = False
                     log(3,"Failed to initialise position refinement, search amplitude is smaller than the resolution")

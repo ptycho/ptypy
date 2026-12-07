@@ -20,6 +20,7 @@ from . import illumination
 from . import sample
 from . import geometry
 from . import data
+from . import flyscan
 
 from .. import utils as u
 from ..utils.verbose import logger, headerline, log
@@ -36,7 +37,8 @@ FType = np.float64
 CType = np.complex128
 
 __all__ = ['ModelManager', 'ScanModel', 'Full', 'Vanilla', 'Bragg3dModel', 'OPRModel', 'BlockScanModel',
-           'BlockVanilla', 'BlockFull', 'BlockOPRModel']
+           'BlockVanilla', 'BlockFull', 'BlockOPRModel', 'FlyScanFull', 'BlockFlyScanFull',
+           'FlyScanGradFull', 'BlockFlyScanGradFull']
 
 class _LogTime(object):
 
@@ -1233,6 +1235,320 @@ class _OPRModel(object):
 
         return new_pods, new_probe_ids, new_object_ids
 
+class _FlyScan(object):
+    """
+    Fly-scan model: each frame is the incoherent sum of K probe/object node
+    pairs placed along a continuous trajectory, a B-spline in time
+    (see :py:mod:`ptypy.core.flyscan`).
+
+    Defaults:
+
+    [name]
+    default = FlyScanFull
+    type = str
+    help =
+    doc =
+
+    [flyscan]
+    default =
+    type = Param
+    help = Fly-scan parameters
+    doc =
+
+    [flyscan.exposure_time]
+    default = None
+    type = float, None
+    help = Detector exposure time per frame [s]
+    doc = Required. The probe moves during this time and the model integrates over it.
+    lowlim = 0
+
+    [flyscan.frame_period]
+    default = None
+    type = float, None
+    help = Trigger period [s]
+    doc = Frame ``j`` starts at ``j * frame_period``. Used if ``frame_times`` is None.
+    lowlim = 0
+
+    [flyscan.frame_times]
+    default = None
+    type = list, array, None
+    help = Start time of each frame [s]
+    doc = One entry per scan point, overrides ``frame_period``.
+
+    [flyscan.position_time]
+    default = 0.5
+    type = float
+    help = When during the exposure the measured positions were sampled
+    doc = Fraction of the exposure: 0 for the frame start (trigger), 0.5 for the
+       middle (positions averaged over the exposure).
+    lowlim = 0
+
+    [flyscan.knot_spacing]
+    default = None
+    type = float, None
+    help = B-spline knot spacing [s]
+    doc = Defaults to 4 frame periods. It must resolve the fastest change of
+       velocity in the scan, for example the turnarounds of a snake scan.
+    lowlim = 0
+
+    [flyscan.spline_order]
+    default = 3
+    type = int
+    help = Order of the B-spline trajectory
+    doc = 3 is a cubic spline with continuous velocity and acceleration. 1 is
+       piecewise linear, the control points are then the positions at the knots.
+    choices = [1, 3]
+
+    [flyscan.nodes]
+    default = 'auto'
+    type = int, str
+    help = Nodes per frame
+    doc = An integer, or 'auto': the smallest number for which, in every frame, no node
+       stands for more than ``delta/2`` of path (``delta`` the probe resolution). Nodes
+       split the exposure into equal time slices, so where the stage moves fastest the
+       slices are longest, and that sets the count. All frames get the same number of
+       nodes because the PODs of a frame are summed with unit weight.
+
+    [flyscan.max_nodes]
+    default = 9
+    type = int
+    help = Upper limit of nodes per frame for 'auto'
+    lowlim = 1
+
+    [flyscan.probe_resolution]
+    default = None
+    type = float, None
+    help = Probe resolution delta = lambda/(2 NA) [m]
+    doc = If None it is estimated from the initial probe when one is given as an
+       array, otherwise from the mean diffraction pattern (bright-field disc).
+    lowlim = 0
+
+    [flyscan.trajectory_init]
+    default = 'fit'
+    type = str
+    help = Initial trajectory
+    doc = 'fit' for a least-squares fit to the scan positions, or the path of an
+       ``.npz`` file with ``t0``, ``dtau`` and ``control_points``.
+
+    [flyscan.fit_smoothness]
+    default = 0.0
+    type = float
+    help = Second-difference penalty of the initial fit
+    lowlim = 0
+
+    [flyscan.probe_scale]
+    default = True
+    type = bool
+    help = Divide the initial probe by sqrt(mean K)
+    doc = So that the summed model intensity of the K nodes matches the data from the start.
+    """
+
+    def __init__(self, ptycho=None, pars=None, label=None):
+        super(_FlyScan, self).__init__(ptycho, pars, label)
+        self.trajectory = None
+        self.fly = None
+
+    def _flyscan_setup(self):
+        """
+        Fit the trajectory and lay out the nodes of all frames. Called once, on
+        the first data chunk, so every MPI rank gets the same node layout.
+        """
+        fp = self.p.flyscan
+        if fp.exposure_time is None:
+            raise RuntimeError('Scan %s: flyscan.exposure_time must be set' % self.label)
+        if self.p.coherence.num_object_modes > 1:
+            raise NotImplementedError('Fly-scan models do not support object modes')
+        if len(self.geometries) > 1:
+            raise NotImplementedError('Fly-scan models do not support multiple energies')
+        if self.p.coherence.num_probe_modes > 99:
+            raise ValueError('At most 99 probe modes are supported')
+        geo = self.geometries[0]
+        psize = np.max(geo.resolution)
+
+        # All positions of the scan, indexed by scan point
+        info = self.ptyscan.info
+        pos_all = info.get('positions_theory')
+        if pos_all is None:
+            pos_all = info.get('positions_scan')
+        num_frames = self.ptyscan.num_frames
+        if pos_all is None or len(pos_all) < num_frames:
+            # positions arrive with the frames: only works if all came in one chunk
+            if len(self.new_diff_views) < num_frames:
+                raise NotImplementedError(
+                    'Scan %s: the PtyScan provides positions per chunk only. The fly-scan '
+                    'model then needs all frames in one chunk (raise frames_per_block).' % self.label)
+            pos_all = np.zeros((num_frames, 2))
+            for dv, pos in zip(self.new_diff_views, self.new_positions):
+                pos_all[dv.layer] = pos
+        pos_all = np.asarray(pos_all, dtype=np.float64)[:num_frames]
+
+        # Frame times
+        if fp.frame_times is not None:
+            frame_times = np.asarray(fp.frame_times, dtype=np.float64)
+            if len(frame_times) < num_frames:
+                raise ValueError('flyscan.frame_times has %d entries for %d frames'
+                                 % (len(frame_times), num_frames))
+            frame_times = frame_times[:num_frames]
+        elif fp.frame_period is not None:
+            frame_times = np.arange(num_frames) * fp.frame_period
+        else:
+            raise RuntimeError('Scan %s: set flyscan.frame_period or flyscan.frame_times' % self.label)
+        exposure = float(fp.exposure_time)
+        period = np.median(np.diff(frame_times)) if num_frames > 1 else exposure
+
+        # Trajectory
+        if fp.trajectory_init == 'fit':
+            dtau = fp.knot_spacing if fp.knot_spacing is not None else 4 * period
+            self.trajectory = flyscan.Trajectory.fit(frame_times + fp.position_time * exposure,
+                                                     pos_all, dtau, lam_smooth=fp.fit_smoothness,
+                                                     order=fp.spline_order)
+        else:
+            with np.load(fp.trajectory_init) as f:
+                self.trajectory = flyscan.Trajectory(f['t0'], f['dtau'], f['control_points'],
+                                                     int(f['order']) if 'order' in f else 3)
+
+        # Probe resolution
+        delta = fp.probe_resolution
+        if delta is None:
+            model = self.p.illumination.get('model') if isinstance(self.p.illumination, dict) else None
+            if isinstance(model, np.ndarray):
+                delta = flyscan.estimate_probe_resolution(model, geo.resolution)
+                logger.info('Fly-scan %s: probe resolution %.3e m from the initial probe' % (self.label, delta))
+            else:
+                delta = flyscan.estimate_resolution_from_diffraction(self.diff.mean, geo.resolution)
+                logger.info('Fly-scan %s: probe resolution %.3e m from the mean diffraction pattern'
+                            % (self.label, delta))
+
+        # Quality of the initial trajectory against the measured positions
+        fit_rms = np.sqrt(((self.trajectory(frame_times + fp.position_time * exposure) - pos_all) ** 2)
+                          .sum(1).mean())
+        msg = 'Fly-scan %s: trajectory RMS deviation from the scan positions %.3e m (%.3f delta)' % (
+            self.label, fit_rms, fit_rms / delta)
+        if fp.trajectory_init == 'fit' and fit_rms > 0.1 * delta:
+            logger.warning(msg + '. Consider a smaller flyscan.knot_spacing.')
+        else:
+            logger.info(msg)
+
+        # Nodes
+        if str(fp.nodes) == 'auto':
+            # One K for all frames: ptypy sums PODs with unit weight, so a frame
+            # with more nodes would be modelled brighter than one with fewer.
+            K_frames = flyscan.nodes_per_frame(self.trajectory, frame_times, exposure, delta, fp.max_nodes + 1)
+            if K_frames.max() > fp.max_nodes:
+                logger.warning('Fly-scan %s: %d frames would need more than flyscan.max_nodes = %d nodes to keep '
+                               'nodes within delta/2, so they are undersampled.'
+                               % (self.label, (K_frames > fp.max_nodes).sum(), fp.max_nodes))
+            K = np.full(num_frames, min(K_frames.max(), fp.max_nodes))
+        else:
+            K = np.full(num_frames, int(fp.nodes))
+        if K.max() > 99:
+            raise ValueError('At most 99 nodes per frame are supported, got %d' % K.max())
+        times, node_frame, node_index = flyscan.node_times(frame_times, exposure, K)
+
+        self.fly = u.Param()
+        self.fly.frame_times = frame_times
+        self.fly.exposure = exposure
+        self.fly.delta = delta
+        self.fly.K = K
+        self.fly.row_start = np.concatenate([[0], np.cumsum(K)[:-1]]).astype(int)
+        self.fly.node_times = times
+        self.fly.node_frame = node_frame
+        self.fly.node_index = node_index
+        self.fly.node_pods = [[] for _ in range(len(times))]
+        self.fly.B = self.trajectory.basis(times)
+        logger.info('Fly-scan %s: %d frames, %d nodes (K from %d to %d, mean %.2f), '
+                    '%d control points, knot spacing %.3e s'
+                    % (self.label, num_frames, len(times), K.min(), K.max(), K.mean(),
+                       self.trajectory.M, self.trajectory.dtau))
+
+    @property
+    def pods_per_view(self):
+        """Number of PODs per diffraction view (nodes times probe modes)."""
+        return int(self.fly.K[0]) * self.p.coherence.num_probe_modes
+
+    def node_positions(self, trajectory=None):
+        """Positions of all nodes (N_nodes, 2) on the given or current trajectory."""
+        traj = self.trajectory if trajectory is None else trajectory
+        return self.fly.B @ traj.control_points
+
+    def _create_pods(self):
+        """
+        Create the PODs of the new frames: one per node and probe mode, sharing
+        the diffraction and mask views of the frame.
+        """
+        logger.info('\n' + headerline('Creating fly-scan PODS', 'l'))
+        if self.fly is None:
+            self._flyscan_setup()
+        new_pods = []
+        new_probe_ids = {}
+        new_object_ids = {}
+
+        existing_probes = list(self.ptycho.probe.storages.keys())
+        existing_objects = list(self.ptycho.obj.storages.keys())
+        probe_id = 'S' + self.label + 'G00'
+        object_id = 'S' + self.label + 'G00'
+        if probe_id not in existing_probes:
+            new_probe_ids[probe_id] = True
+        if object_id not in existing_objects:
+            new_object_ids[object_id] = True
+
+        geometry = self.geometries[0]
+        s_nodes = self.node_positions()
+        pos_pr = u.expect2(0.0)
+        for i in range(len(self.new_diff_views)):
+            dv, mv = self.new_diff_views.pop(0), self.new_mask_views.pop(0)
+            j = dv.layer
+            index = 0 if self._single_exit_buffer_for_all_views else j
+            for k in range(self.fly.K[j]):
+                row = self.fly.row_start[j] + k
+                for pm in range(self.p.coherence.num_probe_modes):
+                    pv = View(container=self.ptycho.probe,
+                              accessrule={'shape': self.probe_shape,
+                                          'psize': geometry.resolution,
+                                          'coord': pos_pr,
+                                          'storageID': probe_id,
+                                          'layer': pm,
+                                          'active': True})
+                    ov = View(container=self.ptycho.obj,
+                              accessrule={'shape': self.object_shape,
+                                          'psize': geometry.resolution,
+                                          'coord': s_nodes[row],
+                                          'storageID': object_id,
+                                          'layer': 0,
+                                          'active': True})
+                    ev = View(container=self.ptycho.exit,
+                              accessrule={'shape': self.exit_shape,
+                                          'psize': geometry.resolution,
+                                          'coord': pos_pr,
+                                          'storageID': dv.storageID + 'G00',
+                                          'layer': index * 10000 + pm * 100 + k,
+                                          'active': dv.active})
+                    views = {'probe': pv, 'obj': ov, 'diff': dv, 'mask': mv, 'exit': ev}
+                    pod = POD(ptycho=self.ptycho, ID=None, views=views, geometry=geometry)
+                    pod.probe_weight = 1.0
+                    pod.object_weight = 1.0
+                    pod.fly_row = row
+                    self.fly.node_pods[row].append(pod)
+                    new_pods.append(pod)
+
+        return new_pods, new_probe_ids, new_object_ids
+
+    def _initialize_probe(self, probe_ids):
+        super(_FlyScan, self)._initialize_probe(probe_ids)
+        illu = self.p.illumination
+        if not self.p.flyscan.probe_scale or illu == str(illu):
+            return
+        model = illu.get('model')
+        if isinstance(model, np.ndarray) or str(model) == 'recon':
+            # given probes are not rescaled to the photon count by init_storage
+            return
+        fac = 1. / np.sqrt(self.fly.K.mean())
+        for pid in probe_ids:
+            s = self.ptycho.probe.S.get(pid)
+            if s is not None:
+                s.data *= fac
+                logger.info('Fly-scan %s: scaled probe %s by 1/sqrt(mean K) = %.3f' % (self.label, pid, fac))
+
 @defaults_tree.parse_doc('scan.Vanilla')
 class Vanilla(_Vanilla, ScanModel):
     pass
@@ -1272,14 +1588,39 @@ class BlockGradFull(BlockFull):
         super(BlockGradFull, self).__init__(ptycho, pars, label)
         self._single_exit_buffer_for_all_views = True
 
+@defaults_tree.parse_doc('scan.FlyScanFull')
+class FlyScanFull(_FlyScan, Full):
+    pass
+
+@defaults_tree.parse_doc('scan.BlockFlyScanFull')
+class BlockFlyScanFull(_FlyScan, BlockFull):
+    pass
+
+@defaults_tree.parse_doc('scan.FlyScanGradFull')
+class FlyScanGradFull(_FlyScan, Full):
+    def __init__(self, ptycho=None, pars=None, label=None):
+        super(FlyScanGradFull, self).__init__(ptycho, pars, label)
+        self._single_exit_buffer_for_all_views = True
+
+@defaults_tree.parse_doc('scan.BlockFlyScanGradFull')
+class BlockFlyScanGradFull(_FlyScan, BlockFull):
+    def __init__(self, ptycho=None, pars=None, label=None):
+        super(BlockFlyScanGradFull, self).__init__(ptycho, pars, label)
+        self._single_exit_buffer_for_all_views = True
+
 # Append illumination and sample defaults
 defaults_tree['scan.Full'].add_child(illumination.illumination_desc)
 defaults_tree['scan.BlockFull'].add_child(illumination.illumination_desc)
 defaults_tree['scan.Full'].add_child(sample.sample_desc)
 defaults_tree['scan.BlockFull'].add_child(sample.sample_desc)
+for _name in ('FlyScanFull', 'BlockFlyScanFull', 'FlyScanGradFull', 'BlockFlyScanGradFull'):
+    defaults_tree['scan.' + _name].add_child(illumination.illumination_desc)
+    defaults_tree['scan.' + _name].add_child(sample.sample_desc)
 
 # Update defaults
 Full.DEFAULT = defaults_tree['scan.Full'].make_default(99)
+for _cls in (FlyScanFull, BlockFlyScanFull, FlyScanGradFull, BlockFlyScanGradFull):
+    _cls.DEFAULT = defaults_tree['scan.' + _cls.__name__].make_default(99)
 
 from . import geometry_bragg
 
