@@ -236,3 +236,38 @@ def aligned_ncorr(a, b, margin_frac=0.1, crop_frac=0.75):
     b = np.roll(b, register_shift(a, b), axis=(-2, -1))
     m = max(1, int(min(a.shape[-2:]) * margin_frac))
     return ncorr(a[..., m:-m, m:-m], b[..., m:-m, m:-m])
+
+
+def FlyScanParams(engine_params, scanmodel="FlyScanFull", frames_per_block=100000, output_path='./',
+                  verbose_level="critical", sim=None, flyscan=None, num_probe_modes=1):
+    """
+    Parameters for a small simulated fly scan (FlyScanSim) reconstructed with
+    a fly-scan model. ``sim`` and ``flyscan`` update the simulator and the
+    model's ``flyscan`` subtree.
+    """
+    p = u.Param()
+    p.frames_per_block = frames_per_block
+    p.verbose_level = verbose_level
+    p.io = u.Param()
+    p.io.home = output_path
+    p.io.rfile = None
+    p.io.interaction = u.Param(active=False)
+    p.io.autosave = u.Param(active=False)
+    p.io.autoplot = u.Param(active=False)
+    p.scans = u.Param()
+    p.scans.FS = u.Param()
+    p.scans.FS.name = scanmodel
+    p.scans.FS.data = u.Param(name='FlyScanSim', shape=32, lines=3, line_length=1.5,
+                              line_spacing=0.25, step=0.15, frame_period=1.0, exposure_time=0.9,
+                              turnaround_time=2.0, psize=172e-6, distance=7.0, energy=6.2,
+                              photons=1e7, save=None)
+    if sim is not None:
+        p.scans.FS.data.update(sim)
+    p.scans.FS.coherence = u.Param(num_probe_modes=num_probe_modes)
+    p.scans.FS.flyscan = u.Param(exposure_time=p.scans.FS.data.exposure_time,
+                                 frame_period=p.scans.FS.data.frame_period, knot_spacing=1.0)
+    if flyscan is not None:
+        p.scans.FS.flyscan.update(flyscan)
+    p.engines = u.Param()
+    p.engines.engine00 = engine_params
+    return p
