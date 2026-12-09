@@ -158,6 +158,100 @@ class ResolutionTest(unittest.TestCase):
         delta = fs.estimate_resolution_from_diffraction((qr < qmax).astype(float), res)
         self.assertAlmostEqual(delta * 2 * qmax * np.sqrt(0.9), 1.0, delta=0.05)
 
+    def test_probe_gradient(self):
+        n, psize = 64, 1.0
+        x = np.arange(n) - n / 2
+        X, Y = np.meshgrid(x, x, indexing='ij')
+        probe = np.exp(-(X ** 2 + Y ** 2) / 50.) * np.exp(0.3j * X)
+        g = fs.probe_gradient(probe, psize)
+        np.testing.assert_allclose(g[0], probe * (-2 * X / 50. + 0.3j), atol=1e-8)
+        np.testing.assert_allclose(g[1], probe * (-2 * Y / 50.), atol=1e-8)
+
+
+class SolverTest(unittest.TestCase):
+
+    def test_assembly_matches_dense(self):
+        rng = np.random.default_rng(2)
+        traj = _random_traj(M=8)
+        t = np.sort(rng.uniform(*traj.t_range, 30))
+        B = traj.basis(t)
+        g = rng.normal(size=(30, 2))
+        A = rng.normal(size=(30, 2, 2))
+        H = A @ A.transpose(0, 2, 1)
+        solver = fs.TrajectorySolver(B, traj.control_points)
+        g_c, H_c = solver.assemble(g, H)
+        Bd = B.toarray()
+        B2 = np.kron(Bd, np.eye(2))
+        Hbd = np.zeros((60, 60))
+        for n in range(30):
+            Hbd[2 * n:2 * n + 2, 2 * n:2 * n + 2] = H[n]
+        np.testing.assert_allclose(g_c, (Bd.T @ g).ravel(), atol=1e-12)
+        np.testing.assert_allclose(H_c.toarray(), B2.T @ Hbd @ B2, atol=1e-12)
+        # block-heptadiagonal: control points couple to at most 3 neighbours
+        i, j = np.nonzero(H_c.toarray())
+        self.assertLessEqual(np.abs(i // 2 - j // 2).max(), 3)
+
+    def test_gauss_newton_solves_quadratic(self):
+        # quadratic node loss sum |B c - s_true|^2 : one GN step reaches the minimum
+        rng = np.random.default_rng(3)
+        truth = _random_traj(M=10)
+        t = np.linspace(*truth.t_range, 80)
+        B = truth.basis(t)
+        c = truth.control_points + 0.1 * rng.normal(size=truth.control_points.shape)
+        solver = fs.TrajectorySolver(B, c, damping=1e-10, remove_translation=False)
+        s = B @ c
+        g = 2 * (s - truth(t))
+        H = np.broadcast_to(2 * np.eye(2), (len(t), 2, 2))
+        dc, info = solver.step(c, g, H)
+        np.testing.assert_allclose(B @ (c + dc), truth(t), atol=1e-6)
+
+    def test_translation_removed_and_step_capped(self):
+        rng = np.random.default_rng(4)
+        traj = _random_traj(M=10)
+        t = np.linspace(*traj.t_range, 80)
+        B = traj.basis(t)
+        g = np.tile([1.0, -2.0], (80, 1)) + 0.1 * rng.normal(size=(80, 2))
+        H = np.broadcast_to(np.eye(2), (80, 2, 2))
+        solver = fs.TrajectorySolver(B, traj.control_points, max_step=0.01)
+        dc, info = solver.step(traj.control_points, g, H)
+        np.testing.assert_allclose(dc.mean(0), 0, atol=1e-12)
+        self.assertLessEqual(np.sqrt((dc ** 2).sum(1)).max(), 0.01 + 1e-12)
+
+    def test_backtrack(self):
+        loss = lambda c: float(((c - 1.0) ** 2).sum())
+        solver = fs.TrajectorySolver(np.eye(4), np.zeros((4, 2)))
+        c = np.zeros((4, 2))
+        step, l = solver.backtrack(c, np.full((4, 2), 3.0), loss)
+        np.testing.assert_allclose(step, 1.5)
+        step, l = solver.backtrack(c, np.full((4, 2), -1.0), loss)
+        np.testing.assert_allclose(step, 0.0)
+
+
+
+
+class LowpassTest(unittest.TestCase):
+
+    def test_lowpass_object(self):
+        rng = np.random.default_rng(0)
+        o = (rng.normal(size=(2, 32, 40)) + 1j * rng.normal(size=(2, 32, 40))).astype(np.complex64)
+        self.assertIs(fs.lowpass_object(o, 0), o)
+        b = fs.lowpass_object(o, 2.0)
+        self.assertEqual(b.dtype, o.dtype)
+        np.testing.assert_allclose(b.mean((-2, -1)), o.mean((-2, -1)), atol=1e-5)
+        self.assertLess(np.abs(np.diff(b, axis=-1)).mean(), 0.3 * np.abs(np.diff(o, axis=-1)).mean())
+        # a plane wave of frequency q is damped by exp(-2 pi^2 sigma^2 q^2)
+        x = np.arange(40)
+        w = np.exp(2j * np.pi * 4 * x / 40.)[None, :] * np.ones((32, 1))
+        np.testing.assert_allclose(fs.lowpass_object(w, 2.0), w * np.exp(-2 * np.pi ** 2 * 4 * 0.01), atol=1e-10)
+
+    def test_lowpass_sigma(self):
+        kw = dict(start=5, lowpass=1.0, interval=20, delta=4e-7, psize=1e-7)
+        self.assertEqual(fs.lowpass_sigma(5, **kw), 4.0)
+        self.assertEqual(fs.lowpass_sigma(24, **kw), 4.0)
+        self.assertEqual(fs.lowpass_sigma(25, **kw), 2.0)
+        self.assertEqual(fs.lowpass_sigma(65, **kw), 0.5)
+        self.assertEqual(fs.lowpass_sigma(85, **kw), 0.0)
+        self.assertEqual(fs.lowpass_sigma(5, 5, 0.0, 20, 4e-7, 1e-7), 0.0)
 
 if __name__ == '__main__':
     unittest.main()

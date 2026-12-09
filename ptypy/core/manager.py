@@ -1239,7 +1239,9 @@ class _FlyScan(object):
     """
     Fly-scan model: each frame is the incoherent sum of K probe/object node
     pairs placed along a continuous trajectory, a B-spline in time
-    (see :py:mod:`ptypy.core.flyscan`).
+    (see :py:mod:`ptypy.core.flyscan`). Use with the regular engines for a
+    fixed trajectory, or with ``position_refinement.method = 'Trajectory'`` in the
+    engine to refine it.
 
     Defaults:
 
@@ -1341,6 +1343,13 @@ class _FlyScan(object):
     type = bool
     help = Divide the initial probe by sqrt(mean K)
     doc = So that the summed model intensity of the K nodes matches the data from the start.
+    [flyscan.max_shift]
+    default = None
+    type = float, None
+    help = Largest expected trajectory correction [m]
+    doc = The object is padded by this margin so refined nodes stay inside it.
+       Defaults to 3 times the probe resolution.
+    lowlim = 0
     """
 
     def __init__(self, ptycho=None, pars=None, label=None):
@@ -1454,7 +1463,10 @@ class _FlyScan(object):
         self.fly.node_times = times
         self.fly.node_frame = node_frame
         self.fly.node_index = node_index
+        self.fly.positions_measured = pos_all
+        self.fly.c0 = self.trajectory.control_points.copy()
         self.fly.node_pods = [[] for _ in range(len(times))]
+        self.fly.max_shift = fp.max_shift if fp.max_shift is not None else 3 * delta
         self.fly.B = self.trajectory.basis(times)
         logger.info('Fly-scan %s: %d frames, %d nodes (K from %d to %d, mean %.2f), '
                     '%d control points, knot spacing %.3e s'
@@ -1531,6 +1543,11 @@ class _FlyScan(object):
                     self.fly.node_pods[row].append(pod)
                     new_pods.append(pod)
 
+        # Margin for trajectory corrections
+        s = self.ptycho.obj.S.get(object_id)
+        if s is not None:
+            s.padding = max(s.padding, int(np.ceil(self.fly.max_shift / np.max(geometry.resolution))))
+
         return new_pods, new_probe_ids, new_object_ids
 
     def _initialize_probe(self, probe_ids):
@@ -1548,6 +1565,55 @@ class _FlyScan(object):
             if s is not None:
                 s.data *= fac
                 logger.info('Fly-scan %s: scaled probe %s by 1/sqrt(mean K) = %.3f' % (self.label, pid, fac))
+
+    def _object_storage(self):
+        return self.ptycho.obj.S['S' + self.label + 'G00']
+
+    def node_dlow(self, s_nodes=None):
+        """
+        Lower corner (N_nodes, 2) of each node's object view in pixels, with
+        the same rounding as ``Storage.update_views``.
+        """
+        s_nodes = self.node_positions() if s_nodes is None else s_nodes
+        st = self._object_storage()
+        dcoord = np.round((s_nodes - st.origin) / st.psize + 0.00001).astype(int)
+        return dcoord - np.asarray(self.object_shape) // 2
+
+    def node_rounding(self, s_nodes=None):
+        """
+        Offset (N_nodes, 2) in metres of each node position from the centre of
+        the pixel its integer-pixel object view sits on. The forward model is
+        evaluated at ``s_nodes - node_rounding(s_nodes)``.
+        """
+        s_nodes = self.node_positions() if s_nodes is None else s_nodes
+        st = self._object_storage()
+        dcoord = np.round((s_nodes - st.origin) / st.psize + 0.00001)
+        return s_nodes - (st.origin + dcoord * st.psize)
+
+    def nodes_in_bounds(self, s_nodes):
+        """True if all node views at s_nodes stay inside the object storage."""
+        lo = self.node_dlow(s_nodes)
+        hi = lo + np.asarray(self.object_shape)
+        return bool((lo >= 0).all() and (hi <= np.asarray(self._object_storage().shape[-2:])).all())
+
+    def apply_trajectory(self, trajectory=None):
+        """
+        Move all local node views to the current (or given, which then becomes
+        current) trajectory. The object storages are not reformatted: their
+        padding (``flyscan.max_shift``) has to absorb the corrections.
+        """
+        if trajectory is not None:
+            self.trajectory = trajectory
+        s_nodes = self.node_positions()
+        storages = set()
+        for row, pods in enumerate(self.fly.node_pods):
+            for pod in pods:
+                ov = pod.ob_view
+                ov.coord = s_nodes[row]
+                ov.storage.update_views(ov)
+                storages.add(ov.storage)
+        return s_nodes
+
 
 @defaults_tree.parse_doc('scan.Vanilla')
 class Vanilla(_Vanilla, ScanModel):

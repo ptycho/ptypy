@@ -14,6 +14,7 @@ from .. import utils as u
 from ..utils import parallel
 from ..utils.verbose import logger, headerline, log
 from .posref import AnnealingRefine, GridSearchRefine
+from .trajectory import TrajectoryRefinementMixin
 
 __all__ = ['BaseEngine', 'Base3dBraggEngine', 'DEFAULT_iter_info', 'PositionCorrectionEngine']
 
@@ -361,7 +362,7 @@ class BaseEngine(object):
         raise NotImplementedError()
 
 
-class PositionCorrectionEngine(BaseEngine):
+class PositionCorrectionEngine(TrajectoryRefinementMixin, BaseEngine):
     """
     A sub class engine that supports position correction
 
@@ -375,7 +376,7 @@ class PositionCorrectionEngine(BaseEngine):
     [position_refinement.method]
     default = Annealing
     type = str
-    help = Annealing or GridSearch
+    help = Annealing or GridSearch, or Trajectory for fly-scan models
 
     [position_refinement.start]
     default = None
@@ -459,10 +460,15 @@ class PositionCorrectionEngine(BaseEngine):
         if (self.p.position_refinement.start is None) and (self.p.position_refinement.stop is None):
             self.do_position_refinement = False
         else:
+            if self.p.position_refinement.method == 'Trajectory':
+                # refines all frames jointly, see TrajectoryRefinementMixin
+                self.do_position_refinement = False
+                return
             for label, scan in self.ptycho.model.scans.items():
                 if getattr(scan, 'fly', None) is not None:
-                    raise RuntimeError('Scan %s is a fly-scan model. position_refinement would move the '
-                                       'nodes of a frame independently.' % label)
+                    raise RuntimeError('Scan %s is a fly-scan model. Method %s would move the nodes of a frame '
+                                       'independently. Use position_refinement.method = Trajectory.'
+                                       % (label, self.p.position_refinement.method))
                 if self.p.position_refinement.amplitude < scan.geometries[0].resolution[0]:
                     self.do_position_refinement = False
                     log(3,"Failed to initialise position refinement, search amplitude is smaller than the resolution")

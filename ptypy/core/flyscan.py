@@ -11,7 +11,8 @@ exposure ``T``) is modelled with ``K`` nodes at the midpoint-rule times
 positions are linear in the control points, ``s = B c``, with ``B`` sparse.
 
 The scan models :py:class:`ptypy.core.manager.FlyScanFull` and
-:py:class:`ptypy.core.manager.BlockFlyScanFull` build on this module.
+:py:class:`ptypy.core.manager.BlockFlyScanFull` and the trajectory refinement
+(:py:mod:`ptypy.engines.trajectory`) build on this module.
 
 This file is part of the PTYPY package.
 
@@ -22,8 +23,10 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
-__all__ = ['Trajectory', 'node_times', 'nodes_per_frame', 'estimate_probe_resolution',
-           'estimate_resolution_from_diffraction', 'second_difference_matrix']
+__all__ = ['Trajectory', 'TrajectorySolver', 'node_times', 'nodes_per_frame',
+           'estimate_probe_resolution', 'estimate_resolution_from_diffraction',
+           'probe_gradient', 'object_gradient', 'second_difference_matrix',
+           'intensity_jacobian', 'loss_weights', 'node_terms']
 
 
 def _bspline_weights(u):
@@ -313,3 +316,275 @@ def estimate_resolution_from_diffraction(mean_frame, resolution, fraction=0.9, m
     q1 = (np.arange(sh[1]) - sh[1] // 2) / (sh[1] * res[1])
     q = np.sqrt(q0[:, None] ** 2 + q1[None, :] ** 2)
     return 1. / (2. * _radius_enclosing(mean_frame, q, fraction))
+
+
+def _spectral_gradient(a, psize):
+    a = np.asarray(a)
+    psize = np.broadcast_to(np.asarray(psize, dtype=np.float64), (2,))
+    sh = a.shape[-2:]
+    q0 = np.fft.fftfreq(sh[0], psize[0])[:, None]
+    q1 = np.fft.fftfreq(sh[1], psize[1])[None, :]
+    fa = np.fft.fft2(a)
+    out = np.array([np.fft.ifft2(2j * np.pi * q0 * fa), np.fft.ifft2(2j * np.pi * q1 * fa)])
+    return out.astype(a.dtype if np.iscomplexobj(a) else np.complex128)
+
+
+def lowpass_object(obj, sigma, xp=np):
+    """
+    Gaussian blur (``sigma`` in pixels) of an object array along its last two
+    axes, by multiplication in Fourier space. ``xp`` is numpy or cupy.
+
+    A position gradient taken on a blurred object is valid over a distance of
+    the order of ``sigma`` instead of a fraction of the probe resolution.
+    """
+    if not sigma or sigma <= 0:
+        return obj
+    q0 = xp.fft.fftfreq(obj.shape[-2])[:, None]
+    q1 = xp.fft.fftfreq(obj.shape[-1])[None, :]
+    filt = xp.exp(-2 * np.pi ** 2 * sigma ** 2 * (q0 ** 2 + q1 ** 2))
+    return xp.fft.ifft2(xp.fft.fft2(obj) * filt).astype(obj.dtype)
+
+
+def lowpass_sigma(iteration, start, lowpass, interval, delta, psize):
+    """
+    Blur in pixels at an iteration: ``lowpass * delta`` at ``start``, halved
+    every ``interval`` iterations, zero once it is below half a pixel.
+    """
+    if not lowpass or lowpass <= 0:
+        return 0.
+    sigma = lowpass * delta / float(np.max(psize)) * 0.5 ** ((iteration - start) // max(int(interval), 1))
+    return float(sigma) if sigma >= 0.5 else 0.
+
+
+def object_gradient(obj, psize, method='fourier'):
+    """
+    Spatial gradient of an object array along its last two axes,
+    ``out[a] = dO/dr_a`` in the order of view coordinates.
+
+    The derivative of the exit wave of a node with respect to its object-view
+    coordinate ``c`` is ``d psi/dc_a = P * dO/dr_a`` (``psi = P(r) O(r + c)``).
+    Taken on the whole object storage it does not depend on the probe
+    vanishing at the edge of its window.
+
+    Parameters
+    ----------
+    obj : array (..., ny, nx)
+    psize : float or (2,) pixel size [m]
+    method : 'central' or 'fourier'
+        Central differences are local, so the sharp edges of a reconstructed
+        object (e.g. at the border of the scanned area) do not ring across the
+        whole object. They are the derivative of ptypy's integer-pixel model
+        for one-pixel moves. 'fourier' is exact for band-limited objects.
+
+    Returns
+    -------
+    array (2, ..., ny, nx), complex
+    """
+    obj = np.asarray(obj)
+    if method == 'fourier':
+        return _spectral_gradient(obj, psize)
+    psize = np.broadcast_to(np.asarray(psize, dtype=np.float64), (2,))
+    out = np.zeros((2,) + obj.shape, dtype=obj.dtype if np.iscomplexobj(obj) else np.complex128)
+    out[0][..., 1:-1, :] = (obj[..., 2:, :] - obj[..., :-2, :]) / (2 * psize[0])
+    out[1][..., :, 1:-1] = (obj[..., :, 2:] - obj[..., :, :-2]) / (2 * psize[1])
+    return out
+
+
+def probe_gradient(probe, psize, grids=None, lz=None):
+    """
+    Spatial gradient of the probe by FFT, along the two view axes.
+
+    Alternative route to the position derivative for far-field geometries:
+    ``P grad(O) = grad(P O) - grad(P) O`` and the first term does not change
+    the far-field intensity, so ``d|Psi|^2/dc = 2 Re[conj(Psi) * (-fw(grad(P) O))]``.
+    This only holds if the probe vanishes at the edge of its window (the
+    spectral derivative wraps around otherwise), which is why the engines use
+    :py:func:`object_gradient` instead.
+
+    If ``grids`` (the sample-plane grids of a far-field propagator,
+    ``propagator.grids_sam``) and ``lz = lambda*z`` are given, the gradient of
+    the quadratic pre-propagation phase is included, i.e. the result is
+    ``exp(-i pi r^2/lz) * grad(exp(i pi r^2/lz) P)``.
+
+    Returns
+    -------
+    array (2, ..., ny, nx), complex
+    """
+    probe = np.asarray(probe)
+    out = _spectral_gradient(probe, psize)
+    if grids is not None and lz is not None:
+        out[0] = out[0] + 2j * np.pi * np.asarray(grids[0]) / lz * probe
+        out[1] = out[1] + 2j * np.pi * np.asarray(grids[1]) / lz * probe
+    return out
+
+
+def intensity_jacobian(psi, dpsi):
+    """
+    Derivative of ``|Psi|^2`` with respect to the node's object-view coordinate,
+
+    ``J_a = 2 Re[conj(Psi) * dPsi_a]``
+
+    with ``psi = fw(P*O)`` and ``dpsi[a] = fw(P * dO/dr_a)`` (see
+    :py:func:`object_gradient`).
+
+    Parameters
+    ----------
+    psi : (..., ny, nx) complex
+    dpsi : (2, ..., ny, nx) complex
+
+    Returns
+    -------
+    (2, ..., ny, nx) real
+    """
+    return 2. * (psi.conj()[None] * dpsi).real
+
+
+def loss_weights(ML_type, Imodel, I, w, fic=1.0, eps=1e-6):
+    """
+    Per-pixel weights turning ``J`` into node gradients and curvatures.
+
+    For a node, ``g = sum_q R*J`` and ``H = sum_q C*J J^T``, where ``Imodel`` is
+    the unscaled model intensity of the whole frame (sum over all its PODs) and
+    ``fic`` the floating-intensity coefficient. The conventions follow the
+    noise models of the ML engine:
+
+    - gaussian, ``LL = sum w (fic*Imodel - I)^2``:
+      ``R = 2 w (fic*Imodel - I) fic``, ``C = 2 w fic^2``
+    - poisson, ``LL = sum w (Im - I ln Im)``, ``Im = fic*Imodel + eps``:
+      ``R = w (1 - I/Im) fic``, ``C = w (I/Im^2) fic^2``
+
+    ``w`` is the gaussian weight array or, for poisson, the mask.
+    """
+    if ML_type == 'gaussian':
+        return 2. * w * (fic * Imodel - I) * fic, 2. * w * fic ** 2
+    elif ML_type == 'poisson':
+        Im = fic * Imodel + eps
+        return w * (1. - I / Im) * fic, w * (I / Im ** 2) * fic ** 2
+    raise NotImplementedError('Trajectory refinement is not available for ML_type %s. '
+                              'The euclid model sums amplitudes over PODs, which does '
+                              'not describe an incoherent sum of nodes.' % ML_type)
+
+
+def node_terms(J, R, C):
+    """
+    Node gradient (2,) and Gauss-Newton curvature (2, 2) from ``J`` (2, ny, nx)
+    and the weights of :py:func:`loss_weights`.
+    """
+    g = (R[None] * J).reshape(2, -1).sum(1)
+    CJ = (C[None] * J).reshape(2, -1)
+    Jf = J.reshape(2, -1)
+    return g, CJ @ Jf.T
+
+
+class TrajectorySolver(object):
+    """
+    Gauss-Newton step for the trajectory control points.
+
+    With node gradients ``g`` (N, 2), node Gauss-Newton curvatures ``H``
+    (N, 2, 2) and the basis ``B`` (N, M):
+
+    ``g_c = B^T g``, ``H_c = B^T blockdiag(H) B`` and
+
+    ``dc = -(H_c + s*(smoothness*D2^T D2 + (prior + damping)*I))^-1 (g_c + s*prior*(c - c0))``
+
+    where ``s`` is the mean diagonal of ``H_c``, which makes the
+    regularisation weights dimensionless. The smoothness term regularises the
+    step, not the trajectory itself, so sharp turnarounds are not biased.
+    The global translation of the step is removed (unless ``prior > 0``,
+    translating all positions is equivalent to translating the object), and
+    the step is scaled down uniformly so no control point moves further
+    than ``max_step``.
+    """
+
+    def __init__(self, B, c0, smoothness=0.0, prior=0.0, damping=1e-3,
+                 max_step=None, remove_translation=True):
+        self.B = sp.csr_matrix(B)
+        self.c0 = np.array(c0, dtype=np.float64)
+        self.M = self.c0.shape[0]
+        self.D = self.c0.shape[1]
+        self.smoothness = smoothness
+        self.prior = prior
+        self.damping = damping
+        self.max_step = max_step
+        self.remove_translation = remove_translation
+        D2 = second_difference_matrix(self.M)
+        self._DtD = sp.kron((D2.T @ D2), sp.identity(self.D), format='csc')
+        self._B2 = sp.kron(self.B, sp.identity(self.D), format='csr')
+
+    def assemble(self, g_nodes, H_nodes):
+        """Return g_c (M*D,) and H_c (M*D, M*D) sparse."""
+        N, D = self.B.shape[0], self.D
+        g_nodes = np.asarray(g_nodes, dtype=np.float64).reshape(N, D)
+        H_nodes = np.asarray(H_nodes, dtype=np.float64).reshape(N, D, D)
+        g_c = (self.B.T @ g_nodes).ravel()
+        base = (np.arange(N) * D)[:, None, None]
+        rows = np.broadcast_to(base + np.arange(D)[None, :, None], (N, D, D)).ravel()
+        cols = np.broadcast_to(base + np.arange(D)[None, None, :], (N, D, D)).ravel()
+        Hbd = sp.csr_matrix((H_nodes.ravel(), (rows, cols)), shape=(N * D, N * D))
+        H_c = (self._B2.T @ Hbd @ self._B2).tocsc()
+        return g_c, H_c
+
+    def step(self, c, g_nodes, H_nodes):
+        """Gauss-Newton step dc (M, D) and a dict with diagnostics."""
+        c = np.asarray(c, dtype=np.float64)
+        g_c, H_c = self.assemble(g_nodes, H_nodes)
+        diag = H_c.diagonal()
+        observed = diag > 0
+        info = {'gnorm': float(np.linalg.norm(g_c)), 'scaled': 1.0}
+        if not observed.any():
+            return np.zeros_like(c), info
+        s = diag[observed].mean()
+        n = self.M * self.D
+        A = H_c + s * (self.smoothness * self._DtD
+                       + (self.prior + self.damping) * sp.identity(n, format='csc'))
+        rhs = g_c + s * self.prior * (c - self.c0).ravel()
+        dc = -np.asarray(spla.spsolve(A.tocsc(), rhs)).reshape(self.M, self.D)
+        info['predicted_decrease'] = float(-(rhs @ dc.ravel()) - 0.5 * dc.ravel() @ (H_c @ dc.ravel()))
+        if self.remove_translation and self.prior <= 0:
+            obs_cp = observed.reshape(self.M, self.D).any(1)
+            dc -= dc[obs_cp].mean(0)
+        if self.max_step is not None:
+            m = np.sqrt((dc ** 2).sum(1)).max()
+            if m > self.max_step:
+                dc *= self.max_step / m
+                info['scaled'] = self.max_step / m
+        return dc, info
+
+    def backtrack(self, c, dc, loss_fn, loss0=None, max_halvings=3, max_doublings=0):
+        """
+        Halve ``dc`` while ``loss_fn(c + dc)`` does not decrease, at most
+        ``max_halvings`` times. Returns the accepted step (zero if none) and
+        the corresponding loss.
+
+        With ``max_doublings > 0`` the step is first doubled, up to that many
+        times, while the loss does not increase and no control point moves
+        further than ``max_step``, and the best of these is taken. Far from the
+        solution the Gauss-Newton step has the right direction but is much too
+        short, because the linearisation of the object only holds over a
+        fraction of the probe resolution. A step that is too short to move any
+        integer-pixel view leaves the loss unchanged, which is why growing is
+        tried before halving.
+        """
+        if loss0 is None:
+            loss0 = loss_fn(c)
+        best, best_loss = None, loss0
+        m = np.sqrt((dc ** 2).sum(1)).max()
+        f = 1.
+        for k in range(max_doublings + 1):
+            loss = loss_fn(c + f * dc)
+            if loss < best_loss:
+                best, best_loss = f * dc, loss
+            elif loss > best_loss:
+                break
+            if self.max_step is None or m <= 0 or f * m >= 0.99 * self.max_step:
+                break
+            f = min(2. * f, self.max_step / m)
+        if best is not None:
+            return best, best_loss
+        step = 0.5 * dc
+        for _ in range(max_halvings):
+            loss = loss_fn(c + step)
+            if loss < loss0:
+                return step, loss
+            step *= 0.5
+        return np.zeros_like(dc), loss0
