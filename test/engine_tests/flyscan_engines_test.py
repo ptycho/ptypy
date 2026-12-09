@@ -43,6 +43,17 @@ class FlyScanModelTest(unittest.TestCase):
         power = u.norm2(P.probe.S['SFSG00'].data)
         self.assertAlmostEqual(power * scan.fly.K.mean() / scan.diff.max_power, 1.0, places=2)
 
+    def test_apply_trajectory(self):
+        P = _run(u.Param(name='DM', numiter=1), level=4)
+        scan = P.model.scans['FS']
+        traj = scan.trajectory.copy()
+        traj.control_points += np.array([2e-8, -3e-8])
+        scan.apply_trajectory(traj)
+        s = scan.node_positions()
+        pod = scan.fly.node_pods[5][0]
+        np.testing.assert_allclose(pod.ob_view.coord, s[5])
+        self.assertTrue(scan.nodes_in_bounds(s))
+
     def test_chunked_loading(self):
         P = _run(u.Param(name='DM', numiter=1), level=4, scanmodel='BlockFlyScanFull', frames_per_block=17)
         scan = P.model.scans['FS']

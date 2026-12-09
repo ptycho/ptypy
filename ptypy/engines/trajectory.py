@@ -27,7 +27,6 @@ __all__ = ['TrajectoryRefinementMixin', 'TrajectoryRefinement']
 # refinement class per backend, looked up in the modules of the engine's base classes
 _BACKENDS = [
     ('projectional_serial_stream', None),
-    ('projectional_cupy_stream', None),
     ('accelerate.cuda_pycuda', None),
     ('accelerate.ocl_pyopencl', None),
     ('accelerate.cuda_cupy', ('ptypy.accelerate.cuda_cupy.engines.trajectory_cupy', 'TrajectoryRefinementCupy')),
