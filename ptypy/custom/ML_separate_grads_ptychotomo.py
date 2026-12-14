@@ -242,6 +242,16 @@ class MLPtychoTomo(PositionCorrectionEngine):
     choices = ['quadratic','all']
     doc = choose between the 'quadratic' approximation (default) or 'all'
 
+    [debug_output_folder]
+    default = ./
+    type = str
+    help = Output Folder for debugging
+
+    [debug_output_rate]
+    default = 100
+    type = int
+    help = Debug rate of saving output
+
     """
 
     SUPPORTED_MODELS = [Full, Vanilla, Bragg3dModel, BlockVanilla, BlockFull, BlockFull3D, GradFull, BlockGradFull]
@@ -609,11 +619,11 @@ class MLPtychoTomo(PositionCorrectionEngine):
                 self.rho.fill(rho_real + 1j * rho_imag)
 
             # FIXME: move saving volumes to run script
-            if parallel.master and (self.curiter+1) % 100 == 0: # curiter starts at zero
+            if parallel.master and (self.curiter+1) % self.p.debug_output_rate == 0: # curiter starts at zero
             # Get SLURM Job ID
                 sid = subprocess.check_output("squeue -u $USER | tail -1| awk '{print $1}'", encoding="ascii", shell=True).strip()
             # Saving volumes every 100 iterations when running simulated problem (saves to npy)
-                np.save('vol_it'+str(self.curiter+1)+'_'+sid, self.rho.storages['S_rho'].data)
+                np.save(self.p.debug_output_folder + '/vol_it'+str(self.curiter+1)+'_'+sid, self.rho.storages['S_rho'].data)
             # Saving probe when running simulated problem
             #    np.save('probe_200iters_'+sid, self.pr.storages['Sscan_00G00'].data)
             # Saving volumes when running real data (saves to cmap)
