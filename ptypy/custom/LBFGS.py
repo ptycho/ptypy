@@ -16,7 +16,7 @@ from ptypy.utils.verbose import logger
 from ptypy.engines.utils import Cnorm2, Cdot
 from ptypy.engines import register
 from ptypy.engines.ML import ML
-from ptypy.core.manager import Full, Vanilla, Bragg3dModel, BlockVanilla, BlockFull, GradFull, BlockGradFull
+from ptypy.core.manager import Full, Vanilla, Bragg3dModel, BlockVanilla, BlockFull, GradFull, BlockGradFull, FlyScanFull, BlockFlyScanFull, FlyScanGradFull, BlockFlyScanGradFull
 
 
 __all__ = ['LBFGS']
@@ -119,7 +119,8 @@ class LBFGS(ML):
     help = Number of BFGS updates to store
     """
 
-    SUPPORTED_MODELS = [Full, Vanilla, Bragg3dModel, BlockVanilla, BlockFull, GradFull, BlockGradFull]
+    SUPPORTED_MODELS = [Full, Vanilla, Bragg3dModel, BlockVanilla, BlockFull, GradFull, BlockGradFull, FlyScanFull, BlockFlyScanFull,
+                        FlyScanGradFull, BlockFlyScanGradFull]
 
     def __init__(self, ptycho_parent, pars=None):
         """

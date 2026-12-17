@@ -93,6 +93,8 @@ class ML_serial(ML):
                 nmodes = scan.p.coherence.num_probe_modes
             except:
                 nmodes = 1
+            # fly-scan models have several PODs (nodes) per probe mode
+            nmodes = getattr(scan, 'pods_per_view', nmodes)
 
             # create buffer arrays
             ash = (fpc * nmodes,) + tuple(geo.shape)
@@ -140,7 +142,8 @@ class ML_serial(ML):
             prep.view_IDs, prep.poe_IDs, prep.addr = serialize_array_access(d)
             # Re-create exit addresses when gradient models (single exit buffer per view) are used
             # TODO: this should not be necessary, kernels should not use exit wave information
-            if self.kernels[prep.label].scanmodel in ("GradFull", "BlockGradFull"):
+            if self.kernels[prep.label].scanmodel in ("GradFull", "BlockGradFull",
+                                                           "FlyScanGradFull", "BlockFlyScanGradFull"):
                 for i,addr in enumerate(prep.addr):
                     nmodes = len(addr[:,2,0])
                     for j,ea in enumerate(addr[:,2,0]):

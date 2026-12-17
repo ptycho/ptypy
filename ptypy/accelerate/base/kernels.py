@@ -916,3 +916,46 @@ class PositionCorrectionKernel(BaseKernel):
         #log(4, "Position correction: updating %s indices" % np.sum(update_indices))
         addr[update_indices] = mangled_addr[update_indices]
         error_state[update_indices] = err_sum[update_indices]
+
+
+class FlyScanGradKernel(BaseKernel):
+    """
+    Per-POD position gradient and Gauss-Newton curvature for fly-scan
+    trajectory refinement (gaussian noise model).
+
+    With ``f`` the propagated exit waves, ``a``/``b`` the propagated
+    ``P * dO/dr_0`` and ``P * dO/dr_1`` (all in the ``aux`` layout, frames x
+    modes), ``J_c = 2 Re[conj(f) * (a, b)_c]``, ``R = 2 w (Imodel - I) fic`` and
+    ``C = 2 w fic^2`` where ``Imodel`` already includes the floating intensity
+    factor, it writes per POD
+    ``out = [sum R J_0, sum R J_1, sum C J_0^2, sum C J_0 J_1, sum C J_1^2]``.
+    """
+
+    def __init__(self, aux, nmodes=1):
+        super(FlyScanGradKernel, self).__init__()
+        self.nmodes = np.int32(nmodes)
+        ash = aux.shape
+        self.fshape = (ash[0] // nmodes, ash[1], ash[2])
+        self.kernels = ['node_terms']
+
+    def allocate(self):
+        pass
+
+    def node_terms(self, b_f, b_a, b_b, Imodel, I, w, fic, out):
+        maxz = I.shape[0]
+        nm = self.nmodes
+        sh = (maxz, nm) + I.shape[1:]
+        f = b_f[:maxz * nm].reshape(sh)
+        a = b_a[:maxz * nm].reshape(sh)
+        b = b_b[:maxz * nm].reshape(sh)
+        fc = fic.reshape(maxz, 1, 1).astype(np.float64)
+        R = (2. * w * (Imodel[:maxz] - I) * fc)[:, None]
+        C = (2. * w * fc ** 2)[:, None]
+        J0 = 2. * np.real(f.conj() * a).astype(np.float64)
+        J1 = 2. * np.real(f.conj() * b).astype(np.float64)
+        o = out[:maxz * nm].reshape(maxz, nm, 5)
+        o[..., 0] = (R * J0).sum((-2, -1))
+        o[..., 1] = (R * J1).sum((-2, -1))
+        o[..., 2] = (C * J0 * J0).sum((-2, -1))
+        o[..., 3] = (C * J0 * J1).sum((-2, -1))
+        o[..., 4] = (C * J1 * J1).sum((-2, -1))

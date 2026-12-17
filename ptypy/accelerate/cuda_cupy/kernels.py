@@ -1633,3 +1633,30 @@ class PositionCorrectionKernel(ab.PositionCorrectionKernel):
             self._ob_shape = (np.int32(ob.shape[-2]), np.int32(ob.shape[-1]))
 
         return self._ob_shape
+
+
+class FlyScanGradKernel(ab.FlyScanGradKernel):
+    """cupy version of the per-POD fly-scan position gradient (see flyscan_pos_grad.cu)."""
+
+    def __init__(self, aux, nmodes=1, queue=None):
+        super().__init__(aux, nmodes)
+        self.queue = queue
+        self.bdim = 16
+        self.node_terms_cuda = load_kernel('flyscan_pos_grad', {
+            'IN_TYPE': 'float' if aux.dtype == np.complex64 else 'double',
+            'OUT_TYPE': 'double',
+            'MATH_TYPE': 'double',
+            'ACC_TYPE': 'double',
+            'BDIM_X': self.bdim,
+            'BDIM_Y': self.bdim
+        })
+
+    def node_terms(self, b_f, b_a, b_b, Imodel, I, w, fic, out):
+        maxz = I.shape[0]
+        npods = int(maxz * self.nmodes)
+        if self.queue is not None:
+            self.queue.use()
+        self.node_terms_cuda(grid=(npods, 1, 1),
+                             block=(self.bdim, self.bdim, 1),
+                             args=(b_f, b_a, b_b, Imodel, I, w, fic, out,
+                                   np.int32(self.nmodes), np.int32(I.shape[1]), np.int32(I.shape[2])))
