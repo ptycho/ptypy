@@ -16,7 +16,6 @@ This file is part of the PTYPY package.
 import numpy as np
 
 from .. import utils as u
-from .. import resources
 from .. import defaults_tree
 from ..core import geometry
 from ..core.data import PtyScan
@@ -267,10 +266,9 @@ class FlyScanSim(PtyScan):
         self.origin = r.min(0)
         extent = np.ceil((r.max(0) - self.origin) / res).astype(int)
         frame = extent + np.array(sh) + 2 * self.margin + 4
-        try:
-            self.obj = resources.flower_obj(tuple(frame))
-        except Exception:
-            self.obj = np.exp(1j * u.gf_2d(np.random.default_rng(1).normal(size=frame), 2.))
+        # smooth random phase object
+        phase = u.gf_2d(np.random.default_rng(1).normal(size=frame), 4.)
+        self.obj = np.exp(1j * phase / phase.std())
         self.rng = np.random.default_rng(p.seed)
         self.load_common_in_parallel = True
         logger.info('FlyScanSim: %d frames, velocity %.3e m/s, smear %.2f delta, %d sub-steps'
